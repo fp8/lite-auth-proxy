@@ -122,7 +122,7 @@ def login(settings: Settings) -> Login:
     if settings.jwt_token:
         # A token was supplied directly; recover the email from its claims so
         # downstream assertions still work without contacting Firebase.
-        return Login(token=settings.jwt_token, email=_email_from_token(settings.jwt_token))
+        return Login(token=settings.jwt_token, email=claim_from_token(settings.jwt_token, "email"))
 
     api_key = _read_secret(settings.firebase_project, settings.firebase_api_key_secret)
     login_str = _read_secret(settings.firebase_project, settings.firebase_login_secret)
@@ -138,13 +138,14 @@ def login(settings: Settings) -> Login:
     return Login(token=token, email=email)
 
 
-def _email_from_token(token: str) -> str:
+def claim_from_token(token: str, claim: str) -> str:
+    """Read one claim from a token without verifying it (the proxy does that)."""
     import base64
 
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
         claims = json.loads(base64.urlsafe_b64decode(payload))
-        return claims.get("email", "")
+        return claims.get(claim, "")
     except Exception:  # noqa: BLE001 - best effort for a supplied token
         return ""

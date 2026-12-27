@@ -13,6 +13,7 @@ import requests
 from behave import given, then, use_step_matcher, when
 
 from proxylib.compose import docker_available, probe_degraded_proxy
+from proxylib.firebase import claim_from_token
 
 use_step_matcher("re")
 
@@ -38,6 +39,46 @@ def step_rl_proxy_running(context):
 def step_grpc_proxy_running(context):
     context.target_url = context.settings.grpc_base_url
     context.headers = {}
+
+
+@given(r"the grpc-transcoding proxy with authentication is running")
+def step_grpc_auth_proxy_running(context):
+    context.target_url = context.settings.grpc_auth_base_url
+    context.headers = {}
+
+
+@given(r"the grpc-transcoding proxy that only allows another user is running")
+def step_grpc_allowlist_proxy_running(context):
+    context.target_url = context.settings.grpc_allowlist_base_url
+    context.headers = {}
+
+
+# --------------------------------------------------------------------------- #
+# Given — credentials sent with every request of the scenario
+# --------------------------------------------------------------------------- #
+@given(r"I present a valid token")
+def step_present_valid_token(context):
+    context.headers["Authorization"] = "Bearer " + context.firebase_token
+
+
+@given(r"I present an invalid token")
+def step_present_invalid_token(context):
+    context.headers["Authorization"] = "Bearer not.a.valid.token"
+
+
+@given(r"I present a valid API key")
+def step_present_valid_apikey(context):
+    context.headers[context.settings.api_key_header] = context.settings.api_key
+
+
+@given(r"I present an invalid API key")
+def step_present_invalid_apikey(context):
+    context.headers[context.settings.api_key_header] = "wrong-key-000000"
+
+
+@given(r'I set the header "(?P<name>[^"]*)" to "(?P<value>[^"]*)"')
+def step_present_header(context, name, value):
+    context.headers[name] = value
 
 
 # --------------------------------------------------------------------------- #
@@ -133,6 +174,13 @@ def step_json_field(context, field, value):
     assert str(data.get(field)) == value, (
         f'expected JSON field "{field}" to be "{value}" but got "{data.get(field)}"'
     )
+
+
+@then(r'the response JSON field "(?P<field>[^"]*)" should be the id of the logged-in user')
+def step_json_field_logged_in_user(context, field):
+    expected = claim_from_token(context.firebase_token, "sub")
+    assert expected, "the Firebase token has no sub claim"
+    step_json_field(context, field, expected)
 
 
 @then(r'the upstream should have received header "(?P<name>[^"]*)" '

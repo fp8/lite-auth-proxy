@@ -32,12 +32,15 @@ Scenario: A request with a valid API key is allowed through
 | `rate_limiting.feature` | A flood of requests is turned away with HTTP 429 | local only |
 | `admin.feature` | The admin control plane refuses unauthenticated calls | flex build |
 | `grpc_transcoding.feature` | REST/JSON is transcoded to gRPC and back; errors map to problem+json | flex build, local only |
+| `grpc_auth.feature` | gRPC calls need a valid login or API key, respect the email allowlist, and carry the caller's identity to the backend | flex build, local only; a Firebase token for two scenarios |
 | `grpc_negative.feature` | The proxy stays up and reports via `/healthz` (503) when a gRPC backend lacks health or reflection | flex build, local Docker |
 
 The gRPC scenarios run against a dedicated `proxy-grpc` instance (gRPC plugin
 enabled) sitting in front of a small real gRPC backend, `grpc-echo` (built from
 `Dockerfile.grpcecho`). Both are started automatically by `run.sh` for the local
-profile. The **negative** scenarios additionally spin up a throwaway stack
+profile. The authentication scenarios use two more instances of the same image:
+`proxy-grpc-auth` (JWT and API key on, port 8891) and `proxy-grpc-allowlist` (an
+email allowlist without the test user, port 8892). The **negative** scenarios additionally spin up a throwaway stack
 (`compose/docker-compose.grpc-negative.yml`) with a deliberately broken backend
 and assert that the proxy stays up and reports the problem via `/healthz` (503) —
 so they need a local Docker daemon and self-skip otherwise.
