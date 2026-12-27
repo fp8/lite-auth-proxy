@@ -14,6 +14,10 @@
 #                plugin pointed at grpc-echo. Convention-mode routes; a path that
 #                matches no gRPC method returns 404 (gRPC-only: no HTTP
 #                fall-through). flex-only.
+#   proxy-grpc-auth      — `proxy-grpc` with authentication switched on (JWT and
+#                API key), as a real deployment would run it. flex-only.
+#   proxy-grpc-allowlist — `proxy-grpc` with JWT on and an email allowlist that
+#                does not contain the test user. flex-only.
 #
 # All proxy knobs are env-var overrides (PROXY_*), so nothing needs to be
 # rebuilt or mounted. run.sh sets PROXY_IMAGE and the flex/lite toggles.
@@ -97,6 +101,46 @@ services:
       PROXY_SECURITY_RATE_LIMIT_ENABLED: "false"
       # gRPC transcoding: discover greeter.v1.Greeter via reflection and expose
       # its unary methods as POST /<pkg>.<Service>/<Method>.
+      PROXY_GRPC_ENABLED: "true"
+      PROXY_GRPC_ROUTE_MODE: convention
+      PROXY_LOG_MODE: ${PROXY_LOG_MODE:-development}
+
+  proxy-grpc-auth:
+    image: ${PROXY_IMAGE}
+    depends_on:
+      - grpc-echo
+    ports:
+      - "${E2E_GRPC_AUTH_PORT:-8891}:8888"
+    environment:
+      GOOGLE_CLOUD_PROJECT: fp8devel
+      PROXY_SERVER_TARGET_URL: http://grpc-echo:50051
+      PROXY_SECURITY_RATE_LIMIT_ENABLED: "false"
+      PROXY_ADMIN_ENABLED: "false"
+      PROXY_AUTH_JWT_ENABLED: "true"
+      PROXY_AUTH_API_KEY_ENABLED: ${E2E_APIKEY_ENABLED:-false}
+      PROXY_AUTH_API_KEY_NAME: ${E2E_API_KEY_HEADER:-X-API-KEY}
+      API_KEY_SECRET: ${E2E_API_KEY:-test-api-key-123456}
+      # Forwarded as x-auth-user-id, which grpc-echo returns as userId. The dash
+      # matters: USER_ID would become X-AUTH-USER_ID.
+      PROXY_AUTH_API_KEY_PAYLOAD_USER-ID: e2e-service
+      PROXY_GRPC_ENABLED: "true"
+      PROXY_GRPC_ROUTE_MODE: convention
+      PROXY_LOG_MODE: ${PROXY_LOG_MODE:-development}
+
+  proxy-grpc-allowlist:
+    image: ${PROXY_IMAGE}
+    depends_on:
+      - grpc-echo
+    ports:
+      - "${E2E_GRPC_ALLOWLIST_PORT:-8892}:8888"
+    environment:
+      GOOGLE_CLOUD_PROJECT: fp8devel
+      PROXY_SERVER_TARGET_URL: http://grpc-echo:50051
+      PROXY_SECURITY_RATE_LIMIT_ENABLED: "false"
+      PROXY_ADMIN_ENABLED: "false"
+      PROXY_AUTH_JWT_ENABLED: "true"
+      PROXY_AUTH_JWT_ALLOWED_EMAILS: someone-else@example.com
+      PROXY_AUTH_API_KEY_ENABLED: "false"
       PROXY_GRPC_ENABLED: "true"
       PROXY_GRPC_ROUTE_MODE: convention
       PROXY_LOG_MODE: ${PROXY_LOG_MODE:-development}

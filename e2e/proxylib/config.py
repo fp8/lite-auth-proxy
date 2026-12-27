@@ -32,6 +32,10 @@ class Settings:
     # grpc-echo backend. None when not available (e.g. remote profile), in which
     # case @grpc scenarios are skipped.
     grpc_base_url: str | None
+    # The same, with JWT and API-key authentication switched on, and with an
+    # email allowlist that excludes the test user. Always set with grpc_base_url.
+    grpc_auth_base_url: str | None
+    grpc_allowlist_base_url: str | None
     # Which image variant is under test: "flex" (all plugins) or "lite".
     build: str
 
@@ -58,6 +62,8 @@ class Settings:
             base_url=_env("E2E_BASE_URL", "http://localhost:8888"),
             rate_limit_base_url=_env("E2E_RL_BASE_URL"),
             grpc_base_url=_env("E2E_GRPC_BASE_URL"),
+            grpc_auth_base_url=_env("E2E_GRPC_AUTH_BASE_URL"),
+            grpc_allowlist_base_url=_env("E2E_GRPC_ALLOWLIST_BASE_URL"),
             build=(_env("E2E_BUILD", "flex") or "flex").lower(),
             api_key=_env("E2E_API_KEY", "test-api-key-123456"),
             api_key_header=_env("E2E_API_KEY_HEADER", "X-API-KEY"),

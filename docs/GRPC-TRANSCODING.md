@@ -372,11 +372,14 @@ reflection (`TestGRPCTranscodeMissingReflection`).
 
 The Gherkin/behave e2e suite ([`e2e/`](../e2e)) runs the **real Docker image**
 in front of the `grpc-echo` backend and asserts the externally-visible
-behaviour. The stack (`e2e/compose/docker-compose.e2e.yml`) adds two services:
+behaviour. The stack (`e2e/compose/docker-compose.e2e.yml`) adds four services:
 
 - **`grpc-echo`** — built from [`Dockerfile.grpcecho`](../Dockerfile.grpcecho).
 - **`proxy-grpc`** — the image under test, with the gRPC plugin enabled
   (convention mode) pointed at `grpc-echo`, exposed on port `8890`.
+- **`proxy-grpc-auth`** — the same with JWT and API-key authentication on, port `8891`.
+- **`proxy-grpc-allowlist`** — the same with JWT and an email allowlist that
+  excludes the test user, port `8892`.
 
 The scenarios live in
 [`e2e/features/grpc_transcoding.feature`](../e2e/features/grpc_transcoding.feature)
@@ -392,6 +395,9 @@ cd e2e && ./run.sh local flex features/grpc_transcoding.feature
 They assert: JSON transcoding round-trips, a second method on the same backend
 is reachable, gRPC `NOT_FOUND`/`INVALID_ARGUMENT` map to `404`/`400 problem+json`,
 and a path matching no gRPC method returns `404 problem+json` (no fall-through).
+[`grpc_auth.feature`](../e2e/features/grpc_auth.feature) asserts that missing or
+wrong credentials and a user outside `allowed_emails` get `401 problem+json`, and
+that the authenticated identity, never one sent by the caller, reaches the backend.
 
 **Negative e2e** lives in
 [`e2e/features/grpc_negative.feature`](../e2e/features/grpc_negative.feature)

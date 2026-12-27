@@ -114,11 +114,15 @@ case "$profile" in
     wait_for_health "http://localhost:8888/healthz" "proxy"
     wait_for_health "http://localhost:8889/healthz" "rate-limit proxy"
     wait_for_health "http://localhost:8890/healthz" "grpc-transcoding proxy"
+    wait_for_health "http://localhost:8891/healthz" "grpc-transcoding proxy with auth"
+    wait_for_health "http://localhost:8892/healthz" "grpc-transcoding proxy with allowlist"
 
     export E2E_BUILD="$variant"
     export E2E_BASE_URL="http://localhost:8888"
     export E2E_RL_BASE_URL="http://localhost:8889"
     export E2E_GRPC_BASE_URL="http://localhost:8890"
+    export E2E_GRPC_AUTH_BASE_URL="http://localhost:8891"
+    export E2E_GRPC_ALLOWLIST_BASE_URL="http://localhost:8892"
     run_behave "$@"
     ;;
 
