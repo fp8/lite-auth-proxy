@@ -1,5 +1,48 @@
 # lite-auth-proxy
 
+# 1.3.0 [2026-12-27]
+
+## gRPC Transcoding Plugin
+
+* **Same authentication as the HTTP path** — the `grpctranscode` middleware owns
+  every non-health request and never reaches the base handler, so it now runs the
+  proxy's own authentication (`plugin.Deps.Authenticate`) first: include/exclude
+  paths, JWT with claim filters and `allowed_emails`, and API key. Identity
+  headers are injected and forwarded as gRPC metadata; a refusal is returned as
+  `application/problem+json`. Before this, API-key-only setups were open and
+  `allowed_emails` was not checked on the gRPC path.
+* **Fix — TLS backends** — `upstream_tls = true` and `https://` targets could not
+  be dialled at all.
+* **Fix — routing and request mapping** — overlapping templates always resolve to
+  the most specific one; text in a template is matched literally; query values for
+  repeated fields no longer crash the request; a value of the wrong type is a
+  `400`; an oversized body is a `413`; the query cannot override a `body: "*"`.
+* **Fix — recovery** — a backend that failed one health check is probed again by
+  incoming requests, not only by `/healthz`.
+* **Fix — `forward_auth_headers = false`** is respected (it was always reset to `true`).
+* **Fix — `forward_auth_headers` prefix match is case-insensitive**: the metadata
+  builder compared canonical Go header keys (`X-Auth-User-Id`) against the
+  configured prefix (`X-AUTH-`) with a case-sensitive `HasPrefix`, so headers set
+  via `http.Header.Set` were never forwarded. Both sides are now lower-cased
+  before comparison.
+
+
+* **REST/JSON to gRPC transcoding** — new `grpctranscode` plugin (flex build only, priority 95) transcodes inbound REST/JSON requests to unary gRPC calls on upstream backends and gRPC responses back to JSON. Fully generic: learns services, methods, message schemas, and REST mappings at runtime via gRPC server reflection — no per-service code stubs and no transcoding config files.
+* **Three route modes**: `annotation` (reads `google.api.http` method options), `convention` (POST `/<pkg>.<Service>/<Method>`), and `auto` (try annotation, fall back to convention).
+* **Fix — `annotation`/`auto` route discovery over reflection**: `parseHTTPAnnotation` now reads the `google.api.http` binding from the marshaled `MethodOptions` bytes directly. The previous fallback re-parsed into a fresh `MethodOptions` and inspected only `GetUnknown()`, which silently lost the binding whenever the `google.api.http` extension (field 72295728) was registered in the binary's global proto registry — exactly the case for descriptors rebuilt from server reflection — yielding zero routes in annotation mode. Added an integration test (`TestGRPCTranscodeAnnotationMode`) covering annotation-mode discovery, which the convention-only suite did not exercise.
+* **Minimal config — backend defaults to `server.target_url`**: the only required gRPC setting is `grpc.enabled = true`; the gRPC backend is taken from `server.target_url` (its `host:port`; an `https://` scheme implies TLS). `[[grpc.backends]]` is **optional** — supply it only for multiple backends or `base_url` route namespacing, in which case it replaces the `server.target_url` default and `server.target_url` must resolve to one of the configured backend addresses (otherwise boot fails, preventing a contradictory config). Each backend's services are discovered independently via reflection.
+* **Sidecar-safe, health-check-driven readiness**: the proxy boots in milliseconds and never fails or crash-loops because a gRPC backend is slow to start — `Start` only dials (lazily); it does not probe or discover. Readiness is established on demand by the health endpoint, with no background polling. The orchestrator's startup probe gates traffic.
+* **`/healthz` translates to a live backend health probe**: new `plugin.ReadinessReporter` interface. On each `/healthz` call the plugin runs a live `grpc.health.v1.Health/Check` against **every** configured backend and, the first time a backend reports `SERVING`, discovers its services via reflection and installs routes (discovery is cached — once, never re-run). Backends are probed **concurrently** (one slow/down backend doesn't serialize the others — `/healthz` latency is the slowest single probe). Readiness is **all-or-nothing**: `/healthz` returns `200` only when every backend is healthy; if any backend fails the body names it. Per-backend results: dest port closed / `NOT_SERVING` → `503 "waiting: …"`; port open but health/reflection absent (`UNIMPLEMENTED`) → `503 "unavailable: …"`; all backends `SERVING`+discovered → `200`. When `grpc.enabled` is set this gRPC health check is **authoritative**: `server.health_check.target` (the HTTP health-proxy target) no longer applies and is not proxied to (a startup warning is logged if both are configured).
+* **Discovery also bootstrapped by requests**: discovery isn't solely tied to `/healthz` — the first request to an undiscovered backend triggers the same probe (throttled per backend), so the endpoint works even when no startup probe is wired up.
+* **gRPC-only routing (no HTTP fall-through)**: when `grpc.enabled` is set the backend is a gRPC service, so a request matching no discovered gRPC method returns **404** `application/problem+json` (or **503** while discovery is still pending), and a matched route whose backend's last probe was not-ready returns **503** ("service not ready") instead of dialling a dead backend. `server.target_url` remains required core config but is not used for routing in gRPC mode.
+* **RFC 9457 error responses**: gRPC errors are returned as `application/problem+json` with standard grpc-gateway status code mapping.
+* **`[grpc]` configuration section** with `PROXY_GRPC_*` env var overrides following the project's naming convention. Config env-override guard tests updated.
+* **Integration tests** with an in-process gRPC server covering convention mode, base_url routing, gRPC status mapping, multi-method discovery, and the readiness/health-check behaviour.
+* **Dedicated implementation docs** — [`docs/GRPC-TRANSCODING.md`](docs/GRPC-TRANSCODING.md) walks through discovery/validation at startup, the three route modes, the per-request transcoding hot path, gRPC→HTTP status mapping, and how to run a gRPC backend locally. Linked from the README and the plugin guide.
+* **Local gRPC test backend** — `cmd/grpc-echo`, a tiny self-contained gRPC server (`greeter.v1.Greeter` with `SayHello`/`Echo`) exposing server reflection + health checking. It needs no protoc/code-gen and builds from the existing modules, so the plugin can be exercised end-to-end against a real gRPC service.
+* **End-to-end coverage** — the Gherkin/behave e2e suite gained `features/grpc_transcoding.feature` (tagged `@flex-only @grpc`), driving the real Docker image in front of a `grpc-echo` container (`Dockerfile.grpcecho`, new `proxy-grpc` compose service on port 8890). Asserts JSON round-trip transcoding, multi-method routing, `NOT_FOUND`/`INVALID_ARGUMENT` → `404`/`400 problem+json`, and that a path matching no gRPC method returns `404 problem+json` (no HTTP fall-through). Scenarios self-skip on the lite image and against remote targets.
+* **Negative testing** — backend-failure handling is covered at both layers. `grpc-echo` gained `-no-health`/`-no-reflection` toggles; integration tests `TestGRPCTranscodeMissingHealth`/`TestGRPCTranscodeMissingReflection` and a black-box `features/grpc_negative.feature` (`@negative`, throwaway `docker-compose.grpc-negative.yml` stack) assert that the proxy **stays up** and its `/healthz` returns `503` naming `health` or `reflection`, rather than crashing against an unusable gRPC backend.
+
 # 1.2.1 [2026-06-01]
 
 ## Testing

@@ -20,6 +20,7 @@ lite-auth-proxy is a lightweight authentication proxy that sits in front of your
 - **Dynamic Control Plane**: Runtime throttle/block/allow rules via `/admin/control` API — no restart needed
 - **Persistent Rule Storage**: Firestore-backed rule sync across Cloud Run instances with zero-latency hot path
 - **Throttle Delay**: Optional DDoS-safe delay on rate-limited responses to improve stability under attack
+- **gRPC Transcoding**: REST/JSON to unary gRPC transcoding via server reflection — no code stubs, no config files
 - **Structured Logging**: JSON/text logging with `slog`, Google Cloud Logging compatible
 - **URL Rewriting**: Strip path prefixes before forwarding
 - **Health Checks**: Configurable health endpoint with proxy-to-downstream support
@@ -110,6 +111,7 @@ flowchart TD
 ## Documentation
 
 - **[Plugin Guide](docs/PLUGINS.md)** — Build variants, plugin configuration, custom builds, and plugin development
+- **[gRPC Transcoding](docs/GRPC-TRANSCODING.md)** — How REST/JSON ↔ gRPC transcoding works, route modes, and running a gRPC backend locally
 - **[Configuration Guide](docs/CONFIGURATION.md)** — Core configuration reference, cross-plugin scenarios, and config validation
 - **[Rate Limiting Guide](docs/RATE-LIMITING.md)** — Per-IP, per-API-key, and per-JWT rate limiting, throttle delay, and dynamic rules
 - **[Admin Control Plane](docs/ADMIN.md)** — Runtime traffic management, rule lifecycle, and serverless caveats

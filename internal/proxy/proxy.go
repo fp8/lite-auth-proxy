@@ -35,6 +35,7 @@ type handler struct {
 	healthProxy   *httputil.ReverseProxy
 	jwtValidator  *jwt.Validator
 	authProviders []plugin.AuthProvider
+	readiness     []plugin.ReadinessReporter
 }
 
 // ProxyDependencies exposes components created inside NewHandlerWithDeps that
@@ -87,6 +88,10 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 
 	var healthProxy *httputil.ReverseProxy
 	if cfg.Server.HealthCheck.Target != "" {
+		if cfg.GRPC.Enabled && logger != nil {
+			logger.Warn("server.health_check.target is ignored because gRPC transcoding is enabled; " +
+				"/healthz is driven by the gRPC backend health check")
+		}
 		healthTarget, err := url.Parse(cfg.Server.HealthCheck.Target)
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid health_check.target: %w", err)
@@ -112,7 +117,9 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 	var ruleStore store.RuleStore
 	rateLimiters := map[string]*ratelimit.RateLimiter{}
 	var authProviders []plugin.AuthProvider
+	var readinessReporters []plugin.ReadinessReporter
 	var pluginMiddlewares []Middleware
+	var baseHandler *handler // assigned below, before any request is served
 
 	if usePlugins {
 		// --- Plugin-based pipeline assembly ---
@@ -162,6 +169,9 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 			StoragePersist: storagePersist,
 			RateLimiters:   rateLimiters,
 			AuthProviders:  nil,
+			Authenticate: func(r *http.Request) *plugin.AuthFailure {
+				return baseHandler.authenticate(r)
+			},
 		}
 
 		// Phase 3: Config validation.
@@ -206,6 +216,9 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 				}
 			}
 		}
+
+		// Plugins that report readiness contribute to /healthz.
+		readinessReporters = plugin.OfType[plugin.ReadinessReporter]()
 	} else {
 		// --- Legacy direct construction (no plugins registered) ---
 
@@ -277,13 +290,14 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 		}
 	}
 
-	baseHandler := &handler{
+	baseHandler = &handler{
 		cfg:           cfg,
 		logger:        logger,
 		proxy:         reverseProxy,
 		healthProxy:   healthProxy,
 		jwtValidator:  jwt.NewValidator(&cfg.Auth.JWT),
 		authProviders: authProviders,
+		readiness:     readinessReporters,
 	}
 
 	// Assemble pipeline: core middleware + plugin middleware.
@@ -345,6 +359,7 @@ func validatePluginAvailability(cfg *config.Config) error {
 		},
 		{cfg.Admin.Enabled, "admin", "admin API is configured but the admin plugin is not compiled in"},
 		{cfg.Auth.APIKey.Enabled, "apikey", "API-key authentication is configured but the apikey plugin is not compiled in"},
+		{cfg.GRPC.Enabled, "grpctranscode", "gRPC transcoding is configured but the grpctranscode plugin is not compiled in"},
 	}
 
 	for _, c := range checks {
@@ -369,76 +384,65 @@ func applyMiddleware(handler http.Handler, middlewares ...Middleware) http.Handl
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	requiresAuth := AuthRequiredFromContext(r.Context())
-	if !requiresAuth {
-		h.forward(w, r)
+	if failure := h.authenticate(r); failure != nil {
+		writeJSON(w, failure.Status, errorResponse{
+			Error:   failure.Code,
+			Message: failure.Message,
+		})
 		return
+	}
+	h.forward(w, r)
+}
+
+// authenticate applies the configured authentication (JWT, then API key) to r and
+// injects the mapped identity headers. It returns nil when the request may
+// proceed. Terminal plugins that answer the request themselves reach it through
+// plugin.Deps.Authenticate, so every path enforces the same rules.
+func (h *handler) authenticate(r *http.Request) *plugin.AuthFailure {
+	if !AuthRequiredFromContext(r.Context()) {
+		return nil
 	}
 
 	// Rate-limit-only mode: both auth methods disabled → pass through without credential check
 	if !h.cfg.Auth.JWT.Enabled && !h.cfg.Auth.APIKey.Enabled {
-		h.forward(w, r)
-		return
+		return nil
 	}
 
-	ip := ClientIP(r)
 	bearerToken, hasBearer := extractBearerToken(r.Header.Get("Authorization"))
 	if h.cfg.Auth.JWT.Enabled && hasBearer {
 		claims, err := h.jwtValidator.ValidateToken(bearerToken)
 		if err != nil {
-			h.respondJWTError(w, err)
-			return
+			return jwtFailure(err)
 		}
 
 		if err := jwt.EvaluateFilters(claims, h.cfg.Auth.JWT.Filters); err != nil {
-			writeJSON(w, http.StatusUnauthorized, errorResponse{
-				Error:   "unauthorized",
-				Message: "access denied",
-			})
-			return
+			return unauthorized("access denied")
 		}
 
 		// Check explicit email allowlist when configured.
 		// An empty AllowedEmails means no restriction — skip the check.
-		if len(h.cfg.Auth.JWT.AllowedEmails) > 0 {
-			if !isEmailAllowed(claims, h.cfg.Auth.JWT.AllowedEmails) {
-				writeJSON(w, http.StatusUnauthorized, errorResponse{
-					Error:   "unauthorized",
-					Message: "access denied",
-				})
-				return
-			}
+		if len(h.cfg.Auth.JWT.AllowedEmails) > 0 && !isEmailAllowed(claims, h.cfg.Auth.JWT.AllowedEmails) {
+			return unauthorized("access denied")
 		}
 
-		_ = ip // IP used by middleware-level rate limiting; no handler-level rate limiting needed.
-
-		mappedHeaders := jwt.MapClaims(claims, h.cfg.Auth.JWT.Mappings, h.cfg.Auth.HeaderPrefix)
-		applyHeaders(r.Header, mappedHeaders)
-		h.forward(w, r)
-		return
+		applyHeaders(r.Header, jwt.MapClaims(claims, h.cfg.Auth.JWT.Mappings, h.cfg.Auth.HeaderPrefix))
+		return nil
 	}
 
 	// Try plugin-based auth providers (e.g. API-key plugin).
-	if len(h.authProviders) > 0 {
-		for _, ap := range h.authProviders {
-			headers, err := ap.Authenticate(r, &h.cfg.Auth)
-			if err != nil {
-				if errors.Is(err, apikey.ErrMissingAPIKey) {
-					continue // this provider doesn't apply; try next
-				}
-				writeJSON(w, http.StatusUnauthorized, errorResponse{
-					Error:   "unauthorized",
-					Message: "invalid api key",
-				})
-				return
+	for _, ap := range h.authProviders {
+		headers, err := ap.Authenticate(r, &h.cfg.Auth)
+		if err != nil {
+			if errors.Is(err, apikey.ErrMissingAPIKey) {
+				continue // this provider doesn't apply; try next
 			}
-			if headers != nil {
-				applyHeaders(r.Header, headers)
-				h.forward(w, r)
-				return
-			}
-			// headers == nil && err == nil means provider is disabled; try next.
+			return unauthorized("invalid api key")
 		}
+		if headers != nil {
+			applyHeaders(r.Header, headers)
+			return nil
+		}
+		// headers == nil && err == nil means provider is disabled; try next.
 	}
 
 	// Legacy inline API-key auth (when no apikey plugin registered).
@@ -446,28 +450,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		headers, err := apikey.ValidateAPIKey(r, &h.cfg.Auth)
 		if err != nil {
 			if errors.Is(err, apikey.ErrMissingAPIKey) {
-				writeJSON(w, http.StatusUnauthorized, errorResponse{
-					Error:   "unauthorized",
-					Message: "missing credentials",
-				})
-				return
+				return unauthorized("missing credentials")
 			}
-			writeJSON(w, http.StatusUnauthorized, errorResponse{
-				Error:   "unauthorized",
-				Message: "invalid api key",
-			})
-			return
+			return unauthorized("invalid api key")
 		}
 
 		applyHeaders(r.Header, headers)
-		h.forward(w, r)
-		return
+		return nil
 	}
 
-	writeJSON(w, http.StatusUnauthorized, errorResponse{
-		Error:   "unauthorized",
-		Message: "missing credentials",
-	})
+	return unauthorized("missing credentials")
+}
+
+func unauthorized(message string) *plugin.AuthFailure {
+	return &plugin.AuthFailure{Status: http.StatusUnauthorized, Code: "unauthorized", Message: message}
 }
 
 func (h *handler) forward(w http.ResponseWriter, r *http.Request) {
@@ -475,6 +471,30 @@ func (h *handler) forward(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// Plugins (e.g. gRPC transcoding) may still be establishing their upstreams.
+	// Report not-ready until they are, so a startup/readiness probe only passes
+	// once the proxy can actually serve — rather than failing the whole process
+	// at boot when an upstream is slow to come up.
+	if errs := h.readinessErrors(); len(errs) > 0 {
+		// The cause is already logged by the plugin's discovery loop; keep this
+		// at Debug so frequent probes don't flood the logs.
+		h.logger.Debug("health check: not ready", "errors", errs)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status": "unavailable",
+			"errors": errs,
+		})
+		return
+	}
+
+	// When gRPC transcoding is enabled, the backend is a gRPC service whose
+	// health is probed over the gRPC health protocol (above). That is the
+	// authoritative readiness signal, so /healthz is driven solely by it — the
+	// HTTP server.health_check.target does not apply and is not proxied to.
+	if h.cfg.GRPC.Enabled {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+
 	if h.cfg.Server.HealthCheck.Target == "" || h.healthProxy == nil {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
@@ -483,16 +503,24 @@ func (h *handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	h.healthProxy.ServeHTTP(w, r)
 }
 
-func (h *handler) respondJWTError(w http.ResponseWriter, err error) {
-	status, message := mapJWTError(err)
-	responseError := "unauthorized"
-	if status == http.StatusBadGateway {
-		responseError = "bad_gateway"
+// readinessErrors collects the messages of any plugin that is not yet ready.
+func (h *handler) readinessErrors() []string {
+	var errs []string
+	for _, rr := range h.readiness {
+		if err := rr.Ready(); err != nil {
+			errs = append(errs, err.Error())
+		}
 	}
-	writeJSON(w, status, errorResponse{
-		Error:   responseError,
-		Message: message,
-	})
+	return errs
+}
+
+func jwtFailure(err error) *plugin.AuthFailure {
+	status, message := mapJWTError(err)
+	code := "unauthorized"
+	if status == http.StatusBadGateway {
+		code = "bad_gateway"
+	}
+	return &plugin.AuthFailure{Status: status, Code: code, Message: message}
 }
 
 func mapJWTError(err error) (int, string) {

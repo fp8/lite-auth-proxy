@@ -69,3 +69,6 @@ testdata/jwt/*.pem
 
 # Cloud Build artifacts
 cloud-build-*.log
+
+# Local build of cmd/grpc-echo
+/grpc-echo

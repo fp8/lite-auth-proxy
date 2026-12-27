@@ -81,6 +81,18 @@ type Stopper interface {
 	Stop() error
 }
 
+// ReadinessReporter is an optional interface a plugin can implement to
+// contribute to the proxy's /healthz readiness. Ready returns nil when the
+// plugin is healthy, or an error describing why it is not yet ready. It is
+// polled on every health-check request, so it must be cheap and safe for
+// concurrent use. A plugin that does background startup work (e.g. waiting for
+// a slow upstream) uses this to keep the proxy serving /healthz while
+// signalling that it is not yet ready, instead of failing the process at boot.
+type ReadinessReporter interface {
+	Plugin
+	Ready() error
+}
+
 // Deps is the shared context that the core passes to plugins during initialization.
 type Deps struct {
 	Config        *config.Config
@@ -90,4 +102,17 @@ type Deps struct {
 	StoragePersist bool
 	RateLimiters  map[string]*ratelimit.RateLimiter
 	AuthProviders []AuthProvider
+
+	// Authenticate applies the core's authentication to a request (path rules,
+	// JWT with filters and allowed emails, API key) and injects the identity
+	// headers. A middleware that answers requests itself, and so never calls the
+	// base handler, must call it first and stop on a non-nil result.
+	Authenticate func(r *http.Request) *AuthFailure
+}
+
+// AuthFailure says why a request was refused, for the caller to render.
+type AuthFailure struct {
+	Status  int    // HTTP status, e.g. 401
+	Code    string // short machine-readable code, e.g. "unauthorized"
+	Message string
 }
