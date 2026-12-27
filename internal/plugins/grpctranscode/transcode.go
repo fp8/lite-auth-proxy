@@ -3,6 +3,8 @@ package grpctranscode
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -54,6 +56,11 @@ func transcodeRequest(
 		var err error
 		bodyBytes, err = io.ReadAll(r.Body)
 		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				problemJSON(w, http.StatusRequestEntityTooLarge, "Request Entity Too Large", "request body exceeds size limit")
+				return
+			}
 			problemJSON(w, http.StatusBadRequest, "Bad Request", "failed to read request body")
 			return
 		}
@@ -67,20 +74,20 @@ func transcodeRequest(
 				return
 			}
 		} else {
-			// Unmarshal into a sub-message field.
+			// Unmarshal into one field, which may be of any kind.
 			fd := entry.inputDesc.Fields().ByName(protoreflect.Name(entry.bodyField))
 			if fd == nil {
 				problemJSON(w, http.StatusInternalServerError, "Internal Server Error",
 					"body field not found in message descriptor: "+entry.bodyField)
 				return
 			}
-			if fd.Kind() == protoreflect.MessageKind {
-				subMsg := dynamicpb.NewMessage(fd.Message())
-				if err := unmarshalOpts.Unmarshal(bodyBytes, subMsg); err != nil {
-					problemJSON(w, http.StatusBadRequest, "Bad Request", "invalid JSON body: "+err.Error())
-					return
-				}
-				reqMsg.Set(fd, protoreflect.ValueOfMessage(subMsg))
+			wrapped, err := json.Marshal(map[string]json.RawMessage{fd.JSONName(): bodyBytes})
+			if err == nil {
+				err = unmarshalOpts.Unmarshal(wrapped, reqMsg)
+			}
+			if err != nil {
+				problemJSON(w, http.StatusBadRequest, "Bad Request", "invalid JSON body: "+err.Error())
+				return
 			}
 		}
 	}
@@ -89,21 +96,28 @@ func transcodeRequest(
 	for name, val := range pathVars {
 		fd := entry.inputDesc.Fields().ByName(protoreflect.Name(name))
 		if fd != nil {
-			setStringField(reqMsg, fd, val)
+			if err := setStringField(reqMsg, fd, val); err != nil {
+				problemJSON(w, http.StatusBadRequest, "Bad Request", err.Error())
+				return
+			}
 		}
 	}
 
-	// Populate from query parameters (only for fields not already set by body/path).
-	for key, vals := range r.URL.Query() {
-		fd := entry.inputDesc.Fields().ByName(protoreflect.Name(key))
-		if fd == nil {
-			continue
-		}
-		if _, inPath := pathVars[key]; inPath {
-			continue
-		}
-		if len(vals) > 0 {
-			setStringField(reqMsg, fd, vals[0])
+	// Populate from query parameters, only for fields the body and path do not
+	// own. With body "*" the body owns every field that is not in the path.
+	if entry.bodyField != "*" {
+		for key, vals := range r.URL.Query() {
+			fd := entry.inputDesc.Fields().ByName(protoreflect.Name(key))
+			if fd == nil || key == entry.bodyField {
+				continue
+			}
+			if _, inPath := pathVars[key]; inPath {
+				continue
+			}
+			if err := setStringField(reqMsg, fd, vals...); err != nil {
+				problemJSON(w, http.StatusBadRequest, "Bad Request", err.Error())
+				return
+			}
 		}
 	}
 
@@ -171,43 +185,67 @@ func transcodeRequest(
 	_, _ = w.Write(respBytes)
 }
 
-// setStringField sets a proto field from a string value, converting types as needed.
-func setStringField(msg *dynamicpb.Message, fd protoreflect.FieldDescriptor, val string) {
+// setStringField sets a proto field from string values, converting types as
+// needed. A repeated field takes every value, a single one takes the first. Maps
+// and messages cannot come from a string and are ignored, as are bytes.
+func setStringField(msg *dynamicpb.Message, fd protoreflect.FieldDescriptor, vals ...string) error {
+	if len(vals) == 0 || fd.IsMap() {
+		return nil
+	}
+	if !fd.IsList() {
+		vals = vals[:1]
+	}
+	for _, val := range vals {
+		v, err := parseScalar(fd, val)
+		if err != nil {
+			return fmt.Errorf("invalid value for %s: expected %s", fd.Name(), fd.Kind())
+		}
+		if !v.IsValid() {
+			return nil
+		}
+		if fd.IsList() {
+			msg.Mutable(fd).List().Append(v)
+		} else {
+			msg.Set(fd, v)
+		}
+	}
+	return nil
+}
+
+// parseScalar converts a string to a value of the field's kind. The value is
+// invalid (not an error) for kinds that a string cannot fill.
+func parseScalar(fd protoreflect.FieldDescriptor, val string) (protoreflect.Value, error) {
 	switch fd.Kind() {
 	case protoreflect.StringKind:
-		msg.Set(fd, protoreflect.ValueOfString(val))
+		return protoreflect.ValueOfString(val), nil
 	case protoreflect.BoolKind:
-		msg.Set(fd, protoreflect.ValueOfBool(val == "true"))
+		b, err := strconv.ParseBool(val)
+		return protoreflect.ValueOfBool(b), err
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
-		if n, err := strconv.ParseInt(val, 10, 32); err == nil {
-			msg.Set(fd, protoreflect.ValueOfInt32(int32(n)))
-		}
+		n, err := strconv.ParseInt(val, 10, 32)
+		return protoreflect.ValueOfInt32(int32(n)), err
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		if n, err := strconv.ParseInt(val, 10, 64); err == nil {
-			msg.Set(fd, protoreflect.ValueOfInt64(n))
-		}
+		n, err := strconv.ParseInt(val, 10, 64)
+		return protoreflect.ValueOfInt64(n), err
 	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
-		if n, err := strconv.ParseUint(val, 10, 32); err == nil {
-			msg.Set(fd, protoreflect.ValueOfUint32(uint32(n)))
-		}
+		n, err := strconv.ParseUint(val, 10, 32)
+		return protoreflect.ValueOfUint32(uint32(n)), err
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		if n, err := strconv.ParseUint(val, 10, 64); err == nil {
-			msg.Set(fd, protoreflect.ValueOfUint64(n))
-		}
+		n, err := strconv.ParseUint(val, 10, 64)
+		return protoreflect.ValueOfUint64(n), err
 	case protoreflect.FloatKind:
-		if f, err := strconv.ParseFloat(val, 32); err == nil {
-			msg.Set(fd, protoreflect.ValueOfFloat32(float32(f)))
-		}
+		f, err := strconv.ParseFloat(val, 32)
+		return protoreflect.ValueOfFloat32(float32(f)), err
 	case protoreflect.DoubleKind:
-		if f, err := strconv.ParseFloat(val, 64); err == nil {
-			msg.Set(fd, protoreflect.ValueOfFloat64(f))
-		}
+		f, err := strconv.ParseFloat(val, 64)
+		return protoreflect.ValueOfFloat64(f), err
 	case protoreflect.EnumKind:
-		enumDesc := fd.Enum()
-		if ev := enumDesc.Values().ByName(protoreflect.Name(val)); ev != nil {
-			msg.Set(fd, protoreflect.ValueOfEnum(ev.Number()))
-		} else if n, err := strconv.ParseInt(val, 10, 32); err == nil {
-			msg.Set(fd, protoreflect.ValueOfEnum(protoreflect.EnumNumber(n)))
+		if ev := fd.Enum().Values().ByName(protoreflect.Name(val)); ev != nil {
+			return protoreflect.ValueOfEnum(ev.Number()), nil
 		}
+		n, err := strconv.ParseInt(val, 10, 32)
+		return protoreflect.ValueOfEnum(protoreflect.EnumNumber(n)), err
+	default:
+		return protoreflect.Value{}, nil
 	}
 }

@@ -12,7 +12,8 @@ reflection, using dynamic protobuf messages to build requests and decode
 responses.
 
 > This plugin is part of the **flex** build only. It is registered at priority
-> `95` and runs ahead of the auth and rate-limiting middleware that wrap it.
+> `95`, after rate limiting and the admin rules, and applies the proxy's own
+> authentication before it answers a request.
 
 - For the at-a-glance config table see [PLUGINS.md → gRPC Transcoding Plugin](PLUGINS.md#grpc-transcoding-plugin).
 - For the env-var naming convention see [ENVIRONMENT.md](ENVIRONMENT.md).
@@ -208,6 +209,10 @@ segment → `[^/]+`) and `{var=**}` (multi-segment → `.+`).
 
 `transcodeRequest` (`transcode.go`) handles one matched request:
 
+0. **Authenticate** — the plugin answers requests itself, so it first runs the
+   proxy's own authentication (`plugin.Deps.Authenticate`): include/exclude
+   paths, JWT with filters and allowed emails, API key. A refusal is returned as
+   `application/problem+json`.
 1. **Match** — the middleware (`BuildMiddleware`) looks up the method+path in
    the route table. No match → `404` (or `503` if discovery is still pending);
    there is no HTTP fall-through (see [Request outcomes](#request-outcomes)).
@@ -216,10 +221,13 @@ segment → `[^/]+`) and `{var=**}` (multi-segment → `.+`).
    - the **JSON body** (`protojson.Unmarshal` into the whole message or the
      selected `bodyField` sub-message; unknown fields are discarded);
    - **path variables** (`{name}` → field `name`);
-   - **query parameters** (only for fields not already set by body/path).
+   - **query parameters** (only for fields the body and path do not own; ignored
+     when the body is the whole message, `body: "*"`). A repeated field takes
+     every value.
 
    Scalar conversions from string path/query values to the proto field's type
-   (int, bool, float, enum, …) are handled by `setStringField`.
+   (int, bool, float, enum, …) are handled by `setStringField`; a value that
+   does not fit the type is a `400`.
 3. **Forward auth as metadata** — when `forward_auth_headers = true`, every
    inbound header whose name starts with the configured auth header prefix
    (default `X-AUTH-`) is copied (lower-cased) into outgoing gRPC metadata. This
@@ -399,9 +407,10 @@ it reports the unusable backend rather than crash-looping.
 
 - **Unary only.** Client/server/bidi streaming methods are skipped during
   discovery.
-- **Backends must expose reflection and health.** There is config for a baked
-  `descriptor_set_path` fallback, but reflection is the supported discovery path
-  today.
-- **First-match routing.** The route table returns the first matching entry; in
+- **Backends must expose reflection and health.** `descriptor_set_path`
+  and `reflection = false` are reserved and have no effect yet: reflection
+  (`grpc.reflection.v1alpha`) is always used.
+- **Most specific route wins.** Literal text is preferred to `{var}`, and that to
+  `{var=**}`, whatever the order of the methods in the proto files. In
   `auto` mode an annotation route shadows the convention route for the same
   method, which is the intended precedence.

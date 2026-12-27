@@ -314,7 +314,7 @@ base_url = "billing"
 | `enabled` | boolean | `false` | `PROXY_GRPC_ENABLED` | Enable gRPC transcoding |
 | `route_mode` | string | `"auto"` | `PROXY_GRPC_ROUTE_MODE` | `"annotation"` (google.api.http), `"convention"` (POST /pkg.Service/Method), or `"auto"` (try annotation, fall back to convention) |
 | `reflection` | boolean | `true` | `PROXY_GRPC_REFLECTION` | Learn schema+routes from backend gRPC server reflection |
-| `descriptor_set_path` | string | `""` | `PROXY_GRPC_DESCRIPTOR_SET_PATH` | Optional baked FileDescriptorSet for air-gapped boot |
+| `descriptor_set_path` | string | `""` | `PROXY_GRPC_DESCRIPTOR_SET_PATH` | Reserved: not implemented yet, reflection is always used |
 | `request_timeout_secs` | integer | `30` | `PROXY_GRPC_REQUEST_TIMEOUT_SECS` | Per-request timeout for gRPC calls |
 | `forward_auth_headers` | boolean | `true` | `PROXY_GRPC_FORWARD_AUTH_HEADERS` | Map injected X-AUTH-* headers to gRPC metadata |
 | `emit_unpopulated` | boolean | `false` | `PROXY_GRPC_EMIT_UNPOPULATED` | protojson: emit zero/absent fields in JSON |
@@ -347,7 +347,7 @@ they then replace the `server.target_url` default.
 ### Requirements
 
 Each gRPC backend **must** expose:
-1. **gRPC server reflection** (`grpc.reflection.v1` or `v1alpha`)
+1. **gRPC server reflection** (`grpc.reflection.v1alpha`)
 2. **gRPC health checking** (`grpc.health.v1.Health`)
 
 Discovery runs in the background, so the proxy **starts immediately even if a

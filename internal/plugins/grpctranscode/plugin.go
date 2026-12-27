@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/fp8/lite-auth-proxy/internal/auth/jwt"
 	"github.com/fp8/lite-auth-proxy/internal/config"
 	"github.com/fp8/lite-auth-proxy/internal/plugin"
 	"google.golang.org/grpc/codes"
@@ -248,7 +247,7 @@ func (p *grpcTranscodePlugin) ensureDiscovered() {
 		if bc.isDiscovered() {
 			continue
 		}
-		p.probe(bc, false) // throttled; safe to call on every request
+		_ = p.probe(bc, false) // throttled; safe to call on every request
 		if !bc.isDiscovered() {
 			pending = true
 		}
@@ -359,16 +358,12 @@ func (p *grpcTranscodePlugin) BuildMiddleware(deps *plugin.Deps) ([]plugin.Middl
 	forwardAuth := deps.Config.GRPC.ForwardAuthHeaders
 	timeout := time.Duration(deps.Config.GRPC.RequestTimeoutSecs) * time.Second
 
-	// The grpctranscode middleware owns the request and never reaches the base
-	// handler where JWT validation + X-AUTH-* injection normally run. So we run
-	// the same auth step here: validate the Bearer JWT, evaluate filters, and
-	// inject the mapped X-AUTH-* headers, which transcodeRequest then forwards as
-	// gRPC metadata. Without this the gRPC path would be unauthenticated and no
-	// identity would reach the backend.
-	authCfg := &deps.Config.Auth
-	var jwtValidator *jwt.Validator
-	if authCfg.JWT.Enabled {
-		jwtValidator = jwt.NewValidator(&authCfg.JWT)
+	// The middleware owns the request and never reaches the base handler, where
+	// authentication normally runs, so it must authenticate here itself. Refuse to
+	// build without it rather than serve the gRPC path unauthenticated.
+	authenticate := deps.Authenticate
+	if authenticate == nil {
+		return nil, errors.New("grpctranscode: no authentication function provided by the core")
 	}
 
 	marshalOpts := protojson.MarshalOptions{
@@ -388,26 +383,11 @@ func (p *grpcTranscodePlugin) BuildMiddleware(deps *plugin.Deps) ([]plugin.Middl
 	// called.
 	mw := func(_ http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Edge auth for the gRPC path: validate the Bearer JWT and inject the
-			// mapped X-AUTH-* identity headers before transcoding.
-			if jwtValidator != nil {
-				token, ok := bearerToken(r.Header.Get("Authorization"))
-				if !ok {
-					problemJSON(w, http.StatusUnauthorized, "Unauthorized", "missing bearer token")
-					return
-				}
-				claims, err := jwtValidator.ValidateToken(token)
-				if err != nil {
-					problemJSON(w, http.StatusUnauthorized, "Unauthorized", "invalid token")
-					return
-				}
-				if err := jwt.EvaluateFilters(claims, authCfg.JWT.Filters); err != nil {
-					problemJSON(w, http.StatusUnauthorized, "Unauthorized", "access denied")
-					return
-				}
-				for name, value := range jwt.MapClaims(claims, authCfg.JWT.Mappings, headerPrefix) {
-					r.Header.Set(name, value)
-				}
+			// Same rules as the HTTP path; also injects the X-AUTH-* headers that
+			// transcodeRequest forwards as gRPC metadata.
+			if failure := authenticate(r); failure != nil {
+				problemJSON(w, failure.Status, http.StatusText(failure.Status), failure.Message)
+				return
 			}
 
 			// Bootstrap discovery from the request path so the endpoint works
@@ -430,8 +410,14 @@ func (p *grpcTranscodePlugin) BuildMiddleware(deps *plugin.Deps) ([]plugin.Middl
 				return
 			}
 			// The route exists (backend was discovered). If its last health probe
-			// found it not-ready, short-circuit rather than dialling a dead backend.
-			if ready, lastErr := entry.backend.status(); !ready {
+			// found it not-ready, probe again (throttled) so it recovers even when
+			// nothing polls /healthz, and short-circuit if it is still not ready.
+			ready, lastErr := entry.backend.status()
+			if !ready {
+				_ = p.probe(entry.backend, false)
+				ready, lastErr = entry.backend.status()
+			}
+			if !ready {
 				detail := "gRPC backend not ready"
 				if lastErr != nil {
 					detail = lastErr.Error()
@@ -479,13 +465,4 @@ func buildRoutes(mode string, logger *slog.Logger, methods []discoveredMethod, b
 		}
 	}
 	return entries
-}
-
-// bearerToken extracts the token from an "Authorization: Bearer <token>" header.
-func bearerToken(authorization string) (string, bool) {
-	const prefix = "Bearer "
-	if len(authorization) > len(prefix) && strings.EqualFold(authorization[:len(prefix)], prefix) {
-		return strings.TrimSpace(authorization[len(prefix):]), true
-	}
-	return "", false
 }

@@ -3,6 +3,7 @@ package grpctranscode
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 
@@ -37,7 +38,7 @@ func newRouteTable() *routeTable {
 	return &routeTable{byBackend: map[*backendConn][]routeEntry{}}
 }
 
-// match finds the first route matching the given HTTP method and path.
+// match finds the most specific route matching the given HTTP method and path.
 // Returns the matched entry and a map of path variable bindings, or nil.
 func (rt *routeTable) match(method, path string) (*routeEntry, map[string]string) {
 	rt.mu.RLock()
@@ -71,6 +72,18 @@ func (rt *routeTable) setBackendRoutes(bc *backendConn, entries []routeEntry) {
 	for _, es := range rt.byBackend {
 		flat = append(flat, es...)
 	}
+	// Descriptors come from maps, so without an order the winner between
+	// overlapping templates would change from one start to the next.
+	sort.SliceStable(flat, func(i, j int) bool {
+		a, b := flat[i].specificity(), flat[j].specificity()
+		if a != b {
+			return a < b
+		}
+		if flat[i].grpcMethod != flat[j].grpcMethod {
+			return flat[i].grpcMethod < flat[j].grpcMethod
+		}
+		return flat[i].backend.address < flat[j].backend.address
+	})
 	rt.flat = flat
 }
 
@@ -137,25 +150,51 @@ func buildAnnotationRoute(
 	}, nil
 }
 
+// templateVar matches one {var} or {var=pattern} in a path template.
+var templateVar = regexp.MustCompile(`\{([^}=]+)(?:=([^}]*))?\}`)
+
 // compilePathTemplate converts a google.api.http path template like
-// "/v1/messages/{name}" into a regex and extracts variable names.
-// Supports {var} and {var=*} and {var=**} patterns.
+// "/v1/messages/{name}" into a regex and extracts variable names. Supports
+// {var}, {var=*}, {var=**} and {var=shelves/*}; everything else is literal.
 func compilePathTemplate(tpl string) (*regexp.Regexp, []string, error) {
 	var varNames []string
-	// Replace {var}, {var=*}, {var=**} with named capture groups.
-	re := regexp.MustCompile(`\{([^}=]+)(?:=[^}]*)?\}`)
-	pattern := re.ReplaceAllStringFunc(tpl, func(match string) string {
-		sub := re.FindStringSubmatch(match)
-		name := sub[1]
-		varNames = append(varNames, name)
-		if strings.Contains(match, "=**") {
-			return "(.+)"
+	var pattern strings.Builder
+	pattern.WriteString("^")
+	pos := 0
+	for _, m := range templateVar.FindAllStringSubmatchIndex(tpl, -1) {
+		pattern.WriteString(wildcardRegex(tpl[pos:m[0]]))
+		varNames = append(varNames, tpl[m[2]:m[3]])
+		sub := "*"
+		if m[4] >= 0 {
+			sub = tpl[m[4]:m[5]]
 		}
-		return "([^/]+)"
-	})
-	compiled, err := regexp.Compile("^" + pattern + "$")
+		pattern.WriteString("(" + wildcardRegex(sub) + ")")
+		pos = m[1]
+	}
+	pattern.WriteString(wildcardRegex(tpl[pos:]) + "$")
+	compiled, err := regexp.Compile(pattern.String())
 	if err != nil {
 		return nil, nil, err
 	}
 	return compiled, varNames, nil
+}
+
+// wildcardRegex quotes literal text and expands the template wildcards * and **.
+func wildcardRegex(s string) string {
+	s = regexp.QuoteMeta(s)
+	s = strings.ReplaceAll(s, `\*\*`, ".+")
+	return strings.ReplaceAll(s, `\*`, "[^/]+")
+}
+
+// specificity is a sort key that puts the more specific template first: literal
+// text before a one-segment variable, that before a multi-segment one, and a
+// longer template before its own prefix ("/v1/{id}:cancel" before "/v1/{id}").
+func (e *routeEntry) specificity() string {
+	key := templateVar.ReplaceAllStringFunc(e.pathTpl, func(v string) string {
+		if strings.Contains(v, "**") {
+			return "\xfe"
+		}
+		return "\xfd"
+	})
+	return key + "\xff"
 }

@@ -119,6 +119,7 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 	var authProviders []plugin.AuthProvider
 	var readinessReporters []plugin.ReadinessReporter
 	var pluginMiddlewares []Middleware
+	var baseHandler *handler // assigned below, before any request is served
 
 	if usePlugins {
 		// --- Plugin-based pipeline assembly ---
@@ -168,6 +169,9 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 			StoragePersist: storagePersist,
 			RateLimiters:   rateLimiters,
 			AuthProviders:  nil,
+			Authenticate: func(r *http.Request) *plugin.AuthFailure {
+				return baseHandler.authenticate(r)
+			},
 		}
 
 		// Phase 3: Config validation.
@@ -286,7 +290,7 @@ func NewHandlerWithDeps(cfg *config.Config, logger *slog.Logger) (http.Handler, 
 		}
 	}
 
-	baseHandler := &handler{
+	baseHandler = &handler{
 		cfg:           cfg,
 		logger:        logger,
 		proxy:         reverseProxy,
@@ -380,76 +384,65 @@ func applyMiddleware(handler http.Handler, middlewares ...Middleware) http.Handl
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	requiresAuth := AuthRequiredFromContext(r.Context())
-	if !requiresAuth {
-		h.forward(w, r)
+	if failure := h.authenticate(r); failure != nil {
+		writeJSON(w, failure.Status, errorResponse{
+			Error:   failure.Code,
+			Message: failure.Message,
+		})
 		return
+	}
+	h.forward(w, r)
+}
+
+// authenticate applies the configured authentication (JWT, then API key) to r and
+// injects the mapped identity headers. It returns nil when the request may
+// proceed. Terminal plugins that answer the request themselves reach it through
+// plugin.Deps.Authenticate, so every path enforces the same rules.
+func (h *handler) authenticate(r *http.Request) *plugin.AuthFailure {
+	if !AuthRequiredFromContext(r.Context()) {
+		return nil
 	}
 
 	// Rate-limit-only mode: both auth methods disabled → pass through without credential check
 	if !h.cfg.Auth.JWT.Enabled && !h.cfg.Auth.APIKey.Enabled {
-		h.forward(w, r)
-		return
+		return nil
 	}
 
-	ip := ClientIP(r)
 	bearerToken, hasBearer := extractBearerToken(r.Header.Get("Authorization"))
 	if h.cfg.Auth.JWT.Enabled && hasBearer {
 		claims, err := h.jwtValidator.ValidateToken(bearerToken)
 		if err != nil {
-			h.respondJWTError(w, err)
-			return
+			return jwtFailure(err)
 		}
 
 		if err := jwt.EvaluateFilters(claims, h.cfg.Auth.JWT.Filters); err != nil {
-			writeJSON(w, http.StatusUnauthorized, errorResponse{
-				Error:   "unauthorized",
-				Message: "access denied",
-			})
-			return
+			return unauthorized("access denied")
 		}
 
 		// Check explicit email allowlist when configured.
 		// An empty AllowedEmails means no restriction — skip the check.
-		if len(h.cfg.Auth.JWT.AllowedEmails) > 0 {
-			if !isEmailAllowed(claims, h.cfg.Auth.JWT.AllowedEmails) {
-				writeJSON(w, http.StatusUnauthorized, errorResponse{
-					Error:   "unauthorized",
-					Message: "access denied",
-				})
-				return
-			}
+		if len(h.cfg.Auth.JWT.AllowedEmails) > 0 && !isEmailAllowed(claims, h.cfg.Auth.JWT.AllowedEmails) {
+			return unauthorized("access denied")
 		}
 
-		_ = ip // IP used by middleware-level rate limiting; no handler-level rate limiting needed.
-
-		mappedHeaders := jwt.MapClaims(claims, h.cfg.Auth.JWT.Mappings, h.cfg.Auth.HeaderPrefix)
-		applyHeaders(r.Header, mappedHeaders)
-		h.forward(w, r)
-		return
+		applyHeaders(r.Header, jwt.MapClaims(claims, h.cfg.Auth.JWT.Mappings, h.cfg.Auth.HeaderPrefix))
+		return nil
 	}
 
 	// Try plugin-based auth providers (e.g. API-key plugin).
-	if len(h.authProviders) > 0 {
-		for _, ap := range h.authProviders {
-			headers, err := ap.Authenticate(r, &h.cfg.Auth)
-			if err != nil {
-				if errors.Is(err, apikey.ErrMissingAPIKey) {
-					continue // this provider doesn't apply; try next
-				}
-				writeJSON(w, http.StatusUnauthorized, errorResponse{
-					Error:   "unauthorized",
-					Message: "invalid api key",
-				})
-				return
+	for _, ap := range h.authProviders {
+		headers, err := ap.Authenticate(r, &h.cfg.Auth)
+		if err != nil {
+			if errors.Is(err, apikey.ErrMissingAPIKey) {
+				continue // this provider doesn't apply; try next
 			}
-			if headers != nil {
-				applyHeaders(r.Header, headers)
-				h.forward(w, r)
-				return
-			}
-			// headers == nil && err == nil means provider is disabled; try next.
+			return unauthorized("invalid api key")
 		}
+		if headers != nil {
+			applyHeaders(r.Header, headers)
+			return nil
+		}
+		// headers == nil && err == nil means provider is disabled; try next.
 	}
 
 	// Legacy inline API-key auth (when no apikey plugin registered).
@@ -457,28 +450,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		headers, err := apikey.ValidateAPIKey(r, &h.cfg.Auth)
 		if err != nil {
 			if errors.Is(err, apikey.ErrMissingAPIKey) {
-				writeJSON(w, http.StatusUnauthorized, errorResponse{
-					Error:   "unauthorized",
-					Message: "missing credentials",
-				})
-				return
+				return unauthorized("missing credentials")
 			}
-			writeJSON(w, http.StatusUnauthorized, errorResponse{
-				Error:   "unauthorized",
-				Message: "invalid api key",
-			})
-			return
+			return unauthorized("invalid api key")
 		}
 
 		applyHeaders(r.Header, headers)
-		h.forward(w, r)
-		return
+		return nil
 	}
 
-	writeJSON(w, http.StatusUnauthorized, errorResponse{
-		Error:   "unauthorized",
-		Message: "missing credentials",
-	})
+	return unauthorized("missing credentials")
+}
+
+func unauthorized(message string) *plugin.AuthFailure {
+	return &plugin.AuthFailure{Status: http.StatusUnauthorized, Code: "unauthorized", Message: message}
 }
 
 func (h *handler) forward(w http.ResponseWriter, r *http.Request) {
@@ -529,16 +514,13 @@ func (h *handler) readinessErrors() []string {
 	return errs
 }
 
-func (h *handler) respondJWTError(w http.ResponseWriter, err error) {
+func jwtFailure(err error) *plugin.AuthFailure {
 	status, message := mapJWTError(err)
-	responseError := "unauthorized"
+	code := "unauthorized"
 	if status == http.StatusBadGateway {
-		responseError = "bad_gateway"
+		code = "bad_gateway"
 	}
-	writeJSON(w, status, errorResponse{
-		Error:   responseError,
-		Message: message,
-	})
+	return &plugin.AuthFailure{Status: status, Code: code, Message: message}
 }
 
 func mapJWTError(err error) (int, string) {

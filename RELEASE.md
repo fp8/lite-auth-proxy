@@ -1,17 +1,25 @@
 # lite-auth-proxy
 
-# 1.3.0 [2026-07-12]
+# 1.3.0 [2026-12-27]
 
 ## gRPC Transcoding Plugin
 
-* **Fix — JWT auth on the gRPC transcode path**: the `grpctranscode` middleware
-  owns every non-health request and never reaches the base handler where JWT
-  validation + `X-AUTH-*` claim injection run, so gRPC-transcoded requests were
-  effectively unauthenticated and forwarded no identity metadata. The middleware
-  now runs the same auth step inline when `auth.jwt.enabled`: it validates the
-  Bearer token, evaluates claim filters, and injects the mapped `X-AUTH-*`
-  headers (which `forward_auth_headers` then forwards as gRPC metadata). Missing
-  or invalid tokens return `401 application/problem+json`.
+* **Same authentication as the HTTP path** — the `grpctranscode` middleware owns
+  every non-health request and never reaches the base handler, so it now runs the
+  proxy's own authentication (`plugin.Deps.Authenticate`) first: include/exclude
+  paths, JWT with claim filters and `allowed_emails`, and API key. Identity
+  headers are injected and forwarded as gRPC metadata; a refusal is returned as
+  `application/problem+json`. Before this, API-key-only setups were open and
+  `allowed_emails` was not checked on the gRPC path.
+* **Fix — TLS backends** — `upstream_tls = true` and `https://` targets could not
+  be dialled at all.
+* **Fix — routing and request mapping** — overlapping templates always resolve to
+  the most specific one; text in a template is matched literally; query values for
+  repeated fields no longer crash the request; a value of the wrong type is a
+  `400`; an oversized body is a `413`; the query cannot override a `body: "*"`.
+* **Fix — recovery** — a backend that failed one health check is probed again by
+  incoming requests, not only by `/healthz`.
+* **Fix — `forward_auth_headers = false`** is respected (it was always reset to `true`).
 * **Fix — `forward_auth_headers` prefix match is case-insensitive**: the metadata
   builder compared canonical Go header keys (`X-Auth-User-Id`) against the
   configured prefix (`X-AUTH-`) with a case-sensitive `HasPrefix`, so headers set

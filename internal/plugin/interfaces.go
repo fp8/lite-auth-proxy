@@ -102,4 +102,17 @@ type Deps struct {
 	StoragePersist bool
 	RateLimiters  map[string]*ratelimit.RateLimiter
 	AuthProviders []AuthProvider
+
+	// Authenticate applies the core's authentication to a request (path rules,
+	// JWT with filters and allowed emails, API key) and injects the identity
+	// headers. A middleware that answers requests itself, and so never calls the
+	// base handler, must call it first and stop on a non-nil result.
+	Authenticate func(r *http.Request) *AuthFailure
+}
+
+// AuthFailure says why a request was refused, for the caller to render.
+type AuthFailure struct {
+	Status  int    // HTTP status, e.g. 401
+	Code    string // short machine-readable code, e.g. "unauthorized"
+	Message string
 }

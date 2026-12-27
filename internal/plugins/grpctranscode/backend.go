@@ -2,12 +2,14 @@ package grpctranscode
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/fp8/lite-auth-proxy/internal/config"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -74,11 +76,11 @@ func (b *backendConn) status() (bool, error) {
 
 // dialBackend establishes a gRPC connection to a backend.
 func dialBackend(ctx context.Context, cfg config.GRPCBackend, upstreamTLS bool) (*backendConn, error) {
-	var opts []grpc.DialOption
-	if !upstreamTLS {
-		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	creds := insecure.NewCredentials()
+	if upstreamTLS {
+		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
 	}
-	conn, err := grpc.NewClient(cfg.Address, opts...)
+	conn, err := grpc.NewClient(cfg.Address, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", cfg.Address, err)
 	}

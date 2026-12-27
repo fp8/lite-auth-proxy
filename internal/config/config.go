@@ -164,7 +164,10 @@ func Load(configPath string) (*Config, error) {
 	configContent := substituteEnvVars(string(data))
 
 	// Parse TOML
-	var config Config
+	config := Config{
+		// On unless the file or the environment turns it off.
+		GRPC: GRPCConfig{ForwardAuthHeaders: true},
+	}
 	if err := toml.Unmarshal([]byte(configContent), &config); err != nil {
 		return nil, fmt.Errorf("failed to parse TOML config: %w", err)
 	}
@@ -696,9 +699,6 @@ func setDefaults(config *Config) {
 	}
 	if config.GRPC.RequestTimeoutSecs == 0 {
 		config.GRPC.RequestTimeoutSecs = 30
-	}
-	if config.GRPC.Enabled {
-		config.GRPC.ForwardAuthHeaders = true
 	}
 
 	// Resolve GOOGLE_CLOUD_PROJECT if needed
